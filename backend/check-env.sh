@@ -7,7 +7,7 @@ for key in productid sw_mode re_mode wlc_mode wlc_band lan_ifname lan_ifnames wl
 done
 BASE=$(cd "$(dirname "$0")/.." && pwd)
 printf '\n开机启动检查（只读）\n'
-awk -F= '$1=="enabled" || $1=="autostart" {print}' "$BASE/config/axdhcp.conf" 2>/dev/null
+awk -F= '$1=="enabled" || $1=="autostart" || $1=="recover_on_link" {print}' "$BASE/config/axdhcp.conf" 2>/dev/null
 printf 'jffs2_scripts=%s\n' "$(nvram get jffs2_scripts 2>/dev/null)"
 for hook in /koolshare/init.d/V99axdhcp.sh /koolshare/init.d/S99axdhcp.sh /jffs/scripts/services-start /koolshare/bin/ks-services-start.sh; do
     if [ -e "$hook" ]; then ls -ldn "$hook"; else printf 'missing: %s\n' "$hook"; fi

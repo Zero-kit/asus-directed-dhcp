@@ -1,5 +1,11 @@
 # 本地验证记录
 
+## 0.5.7 配置解析与日志轮转（2026-11-30）
+
+在 macOS arm64 临时目录中编译上游 dnsmasq 2.91。源码归档通过 Buildroot 记录的 SHA-256 校验。通过 `AXDHCP_TEST_DNSMASQ` 使用实际二进制运行回归，插件生成的配置通过 `dnsmasq --test`，旧的手动 server identifier 参数仍能重现解析错误。 [上游归档](https://dnsmasq.org/dnsmasq-2.91.tar.xz) [Buildroot 校验记录](https://lists.buildroot.org/pipermail/buildroot/2025-April/776660.html)
+
+日志轮转测试使用临时 dnsmasq 实例，关闭 DNS 监听且未配置 DHCP 地址池。运行插件的轮转函数后，旧日志移动到 `dhcp.log.1`，同一进程重新打开 `dhcp.log`，退出时的日志写入新文件。测试通过本地测试进程的 PID 发信号，AX86U 的 procfs 进程校验、DHCP 报文隔离、续租及断线恢复仍待现场验收。
+
 ## 0.5.6 services-start 开机入口（2026-10-06）
 
 用户确认重启后无日志，报告中的运行由手动启动产生。已保存 autostart=1、enabled=1，手动 DHCP 启动正常。读取公开 https://github.com/koolshare/rogsoft/raw/refs/heads/master/softcenter/softcenter/bin/ks-services-start.sh，该调度器仅 find V* 并无参数执行；原 S99 入口不匹配 AP/中继服务启动路径。安装改为 V99axdhcp.sh，旧 S99 纳入事务迁移和失败恢复，卸载恢复保存两类入口。

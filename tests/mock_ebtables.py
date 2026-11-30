@@ -13,6 +13,15 @@ args = sys.argv[1:]
 if args[:2] != ["-t", "filter"]:
     sys.exit(2)
 args = args[2:]
+if args[0] == "-L" and " ".join(args[1:]) == os.environ.get("AXDHCP_MOCK_FAIL_LIST"):
+    print("simulated listing failure", file=sys.stderr)
+    sys.exit(1)
+if args == ["-L"]:
+    db["journal"].append(args)
+    for name, rules in db["chains"].items():
+        print(f"Bridge chain: {name}, entries: {len(rules)}")
+    path.write_text(json.dumps(db))
+    sys.exit(0)
 op, chain = args[:2]
 rest = args[2:]
 mutation = op in ("-N", "-X", "-A", "-I", "-D", "-F")

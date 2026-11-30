@@ -59,6 +59,8 @@ class BackendTests(unittest.TestCase):
         self.assertIn("enabled=0\n", result.stdout)
         self.assertIn("autostart=0\n", result.stdout)
         self.assertIn("pool_confirmed=0\n", result.stdout)
+        self.config.write_text(EXAMPLE.replace("recover_on_link=0\n", ""))
+        self.assertIn("recover_on_link=0\n", self.call("validate", self.config).stdout)
 
     def test_custom_interfaces_validate_and_rules_restore_selected_bridge(self):
         self.assertEqual(self.valid({"bridge":"br-lan","backhaul":"wifi1","downstream":"wifi0,wifi1.2"}).returncode,0)
@@ -290,6 +292,18 @@ boot
         self.assertFalse((self.run / "boot.pending").exists())
         self.assertEqual((self.run / "state").read_text(),"unverified\n")
 
+    def test_boot_launch_failure_after_readiness_is_reported_as_fault(self):
+        self.valid({"enabled": "1", "autostart": "1", "pool_confirmed": "1", "dns_confirmed": "1"})
+        result = self.shell('''
+preflight() { [ "$REPORT_ERRORS" = 0 ] || die 'Network changed before launch'; }
+boot
+''')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.run / "state").read_text(), "fault\n")
+        self.assertIn("Network changed before launch", (self.run / "last-error").read_text())
+        self.assertFalse((self.run / "boot.pending").exists())
+        self.assertFalse((self.run / "generation").exists())
+
     def test_boot_timeout_records_cause_without_starting_dhcp(self):
         self.valid({"enabled":"1","autostart":"1","pool_confirmed":"1","dns_confirmed":"1"})
         r=self.shell('''
@@ -388,6 +402,27 @@ remove_rules || exit 4
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(self.db_read()["chains"]["AXDI"],[["-p","ARP","-j","DROP"]])
 
+    def test_cleanup_keeps_recovery_records_until_verified(self):
+        for failed_listing, detail in [
+            ("AXDI", "remaining chains: AXDI"),
+            ("", "simulated listing failure"),
+        ]:
+            with self.subTest(failed_listing=failed_listing):
+                result = self.shell(f'''
+install_rules || exit 1
+printf 'cleanup-gen\\n' > "$RUN/generation"
+export AXDHCP_MOCK_FAIL_LIST={shlex.quote(failed_listing)}
+abort_transaction unverified && exit 2
+[ "$(cat "$RUN/state")" = fault ] || exit 3
+[ -f "$RUN/rules.owned" ] && [ -f "$RUN/rules.fingerprint" ] && [ -f "$RUN/generation" ] || exit 4
+unset AXDHCP_MOCK_FAIL_LIST
+abort_transaction unverified || exit 5
+[ ! -f "$RUN/rules.owned" ] && [ ! -f "$RUN/rules.fingerprint" ] && [ ! -f "$RUN/generation" ]
+''')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(detail, (self.run / "control.log").read_text())
+                self.assertEqual(set(self.db_read()["chains"]), {"INPUT", "OUTPUT", "FORWARD"})
+
     def test_failure_at_each_filter_mutation_restores_parent_chains(self):
         # Three creations, five appends per interface, three tails, three hooks.
         for downstream, count in [("eth6",14),("wl1.1",14),("eth6,wl1.1",19)]:
@@ -462,6 +497,47 @@ abort_transaction unverified || exit 2
         self.assertIn("AXDI",self.db_read()["chains"])
         self.assertEqual((self.run / "state").read_text(),"fault\n")
 
+    def test_stop_retains_filters_if_live_process_loses_command_identity(self):
+        result = self.shell('''
+install_rules || exit 1
+printf '123 456 current-gen\\n' > "$RUN/dns.identity"
+owned_process() {
+    [ ! -e "$RUN/signaled" ] || return 1
+    proc_pid=123
+    proc_start=456
+}
+kill() { [ "$*" = '-TERM 123' ] || exit 2; : > "$RUN/signaled"; }
+process_stat() { printf '456 S\\n'; }
+sleep() { :; }
+abort_transaction unverified && exit 3
+[ -f "$RUN/signaled" ] && [ -f "$RUN/dns.identity" ]
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("AXDI", self.db_read()["chains"])
+        self.assertEqual((self.run / "state").read_text(), "fault\n")
+
+    def test_stop_allows_cleanup_when_original_process_is_dead_or_pid_reused(self):
+        for process in ("456 Z", "789 S"):
+            with self.subTest(process=process):
+                result = self.shell(f'''
+printf '123 456 current-gen\\n' > "$RUN/dns.identity"
+owned_process() {{ return 1; }}
+process_stat() {{ printf '%s\\n' {shlex.quote(process)}; }}
+kill() {{ exit 2; }}
+LOCKED=1
+stop_dns && [ ! -e "$RUN/dns.identity" ]
+''')
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_process_stat_parses_command_name_with_spaces_and_parentheses(self):
+        result = self.shell('''
+printf '123 (dns ) process) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 456 0\\n' > "$RUN/stat.fixture"
+awk() { command awk "$1" "$RUN/stat.fixture"; }
+process_stat 123
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "456 Z\n")
+
     def test_watchdog_rule_fault_stops_service_before_cleanup(self):
         r=self.shell('''
 install_rules || exit 1
@@ -479,6 +555,190 @@ watch test-gen
         self.assertIn("stop:test-gen",(self.run / "emergency").read_text())
         self.assertEqual((self.run / "state").read_text(),"fault\n")
         self.assertEqual(set(self.db_read()["chains"]),{"INPUT","OUTPUT","FORWARD"})
+        self.assertIn("Watchdog detected fault: filter rules: rule contents changed", (self.run / "control.log").read_text())
+
+    def test_watchdog_logs_network_and_process_failures(self):
+        scenarios = [
+            ("network_fingerprint() { printf 'partial\\ninterface eth7 lost carrier\\n'; return 1; }",
+             "network check: interface eth7 lost carrier"),
+            ("network_fingerprint() { printf 'eth7=down\\n'; }",
+             "network state changed: line 1, expected [eth7=up], observed [eth7=down]"),
+            ("owned_process() { [ \"$1\" != timer ]; }",
+             "rollback supervisor process is missing or its identity changed"),
+            ("owned_process() { [ \"$1\" != dns ]; }",
+             "dnsmasq process is missing or its identity changed"),
+        ]
+        for simulation, reason in scenarios:
+            with self.subTest(reason=reason):
+                result = self.shell(f'''
+printf 'diagnostic-gen\\n' > "$RUN/generation"
+printf 'dhcp\\n' > "$RUN/mode"
+printf 'eth7=up\\n' > "$RUN/network.initial"
+: > "$RUN/ready"
+: > "$RUN/control.log"
+check_rules() {{ return 0; }}
+network_fingerprint() {{ printf 'eth7=up\\n'; }}
+owned_process() {{ return 0; }}
+stop_dns() {{ return 0; }}
+{simulation}
+watch diagnostic-gen
+''')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"Watchdog detected fault: {reason}", (self.run / "control.log").read_text())
+
+    def test_supervision_does_not_report_fault_after_normal_stop(self):
+        for lock_status in (0, 1):
+            with self.subTest(lock_status=lock_status):
+                result = self.shell(f'''
+token=stopping-gen
+printf '%s\\n' "$token" > "$RUN/generation"
+: > "$RUN/ready"
+stop_dns() {{ return 0; }}
+lock() {{
+    rm -f "$RUN/generation" "$RUN/ready"
+    state unverified
+    return {lock_status}
+}}
+supervision_fault 'Watchdog detected fault: dnsmasq process is missing'
+''')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.run / "state").read_text(), "unverified\n")
+                self.assertFalse((self.run / "control.log").exists())
+                self.assertFalse((self.run / "fault.stopping-gen").exists())
+
+    def test_supervision_records_active_fault_when_cleanup_lock_is_busy(self):
+        result = self.shell('''
+token=busy-gen
+printf '%s\\n' "$token" > "$RUN/generation"
+: > "$RUN/ready"
+stop_dns() { [ "$1" = "$token" ] && : > "$RUN/stopped"; }
+lock() { [ -f "$RUN/stopped" ] || exit 3; return 1; }
+supervision_fault 'Watchdog detected fault: interface eth7 lost carrier'
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.run / "fault.busy-gen").exists())
+        self.assertIn("interface eth7 lost carrier", (self.run / "control.log").read_text())
+
+    def test_continuous_timer_stops_dns_after_interrupted_launch(self):
+        result = self.shell('''
+install_rules || exit 2
+printf 'interrupted-gen\\n' > "$RUN/generation"
+printf 'continuous\\n' > "$RUN/deadline"
+printf 'continuous\\n' > "$RUN/lifetime"
+printf '99999999 123 interrupted-gen\\n' > "$RUN/launch.identity"
+identity() { return 1; }
+stop_dns() { printf '%s\\n' "$1" >> "$RUN/stops"; }
+sleep() { exit 3; }
+timer interrupted-gen
+''')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.run / "stops").read_text().splitlines()[0], "interrupted-gen")
+        self.assertIn("launch process exit before readiness", (self.run / "control.log").read_text())
+        self.assertEqual((self.run / "state").read_text(), "fault\n")
+        self.assertFalse((self.run / "launch.identity").exists())
+        self.assertEqual(set(self.db_read()["chains"]), {"INPUT", "OUTPUT", "FORWARD"})
+
+    def test_dhcp_log_rotation_retries_reopen_and_preserves_history(self):
+        result = self.shell('''
+printf 'current-gen\\n' > "$RUN/generation"
+: > "$RUN/ready"
+printf 'previous record\\n' > "$RUN/dhcp.log.1"
+dd if=/dev/zero of="$RUN/dhcp.log" bs=1024 count=256 2>/dev/null
+owned_process() { [ "$*" = 'dns current-gen' ] && proc_pid=123; }
+kill() {
+    [ "$*" = '-USR2 123' ] || exit 5
+    [ ! -e "$RUN/dhcp.log" ] && [ -f "$RUN/dhcp.log.1" ] || exit 6
+    if [ ! -f "$RUN/reopen-attempted" ]; then : > "$RUN/reopen-attempted"; return 1; fi
+    printf 'new record\\n' > "$RUN/dhcp.log"
+}
+rotate_dhcp_log other-gen
+[ -e "$RUN/dhcp.log" ] && [ ! -e "$RUN/reopen-attempted" ] || exit 2
+rotate_dhcp_log current-gen
+[ ! -e "$RUN/dhcp.log" ] && [ -e "$RUN/reopen-attempted" ] || exit 3
+rotate_dhcp_log current-gen
+rotate_dhcp_log current-gen
+[ "$(cat "$RUN/dhcp.log")" = 'new record' ] && [ ! -d "$RUN/lock" ]
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.run / "dhcp.log.1").stat().st_size, 262144)
+        self.assertIn("Could not reopen DHCP log", (self.run / "control.log").read_text())
+
+    def test_link_recovery_restarts_only_after_stable_matching_network(self):
+        self.valid({"enabled":"1", "pool_confirmed":"1", "dns_confirmed":"1", "recover_on_link":"1"})
+        result = self.shell('''
+printf 'continuous\\n' > "$RUN/lifetime"
+printf 'dhcp\\n' > "$RUN/mode"
+printf 'lost-gen\\n' > "$RUN/generation"
+printf 'original\\n' > "$RUN/network.initial"
+token=lost-gen
+identity() { printf '123\\n'; }
+stop_dns() { :; }
+network_fingerprint() {
+    attempt=$(cat "$RUN/probes" 2>/dev/null || printf '0')
+    attempt=$((attempt+1))
+    printf '%s\\n' "$attempt" > "$RUN/probes"
+    [ "$attempt" != 2 ] || { printf 'different network\\n'; return; }
+    printf 'original\\n'
+}
+sleep() { :; }
+launch() { [ "$LIFETIME" = continuous ] && cat "$RUN/probes" > "$RUN/restarted"; }
+supervision_fault 'link lost' link
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.run / "restarted").read_text(), "5\n")
+        self.assertFalse((self.run / "recovery.pending").exists())
+
+    def test_manual_stop_cancels_link_recovery(self):
+        self.valid({"enabled":"1", "pool_confirmed":"1", "dns_confirmed":"1", "recover_on_link":"1"})
+        result = self.shell('''
+printf 'continuous\\n' > "$RUN/lifetime"
+printf 'dhcp\\n' > "$RUN/mode"
+printf 'lost-gen\\n' > "$RUN/generation"
+printf 'original\\n' > "$RUN/network.initial"
+token=lost-gen
+identity() { printf '123\\n'; }
+stop_dns() { :; }
+sleep() { sh ''' + shlex.quote(str(BACKEND)) + ''' stop || exit 9; }
+network_fingerprint() { exit 3; }
+launch() { exit 4; }
+supervision_fault 'link lost' link
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.run / "recovery.pending").exists())
+        self.assertEqual((self.run / "state").read_text(), "unverified\n")
+
+    def test_watchdog_classifies_only_link_check_failures_for_recovery(self):
+        for code, expected in [(1, ""), (2, "link")]:
+            with self.subTest(code=code):
+                result = self.shell(f'''
+printf 'fault-gen\\n' > "$RUN/generation"
+: > "$RUN/ready"
+check_rules() {{ return 0; }}
+network_fingerprint() {{ printf 'probe failure\\n'; return {code}; }}
+supervision_fault() {{ printf '%s' "$2"; }}
+watch fault-gen
+''')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_timer_accepts_readiness_published_while_checking_launch_owner(self):
+        result = self.shell('''
+printf 'starting-gen\\n' > "$RUN/generation"
+printf 'continuous\\n' > "$RUN/deadline"
+printf 'continuous\\n' > "$RUN/lifetime"
+printf '%s 123 starting-gen\\n' "$$" > "$RUN/launch.identity"
+identity() {
+    : > "$RUN/ready"
+    rm -f "$RUN/launch.identity"
+    return 1
+}
+sleep() { [ -f "$RUN/ready" ] && exit 0; exit 3; }
+owned_process() { [ "$1" = watch ]; }
+stop_dns() { exit 2; }
+timer starting-gen
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.run / "control.log").exists())
 
     def test_stale_dns_generation_is_not_killed(self):
         (self.run / "dns.identity").write_text("123 456 current-generation\n")

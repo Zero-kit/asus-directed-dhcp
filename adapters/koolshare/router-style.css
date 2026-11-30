@@ -34,3 +34,9 @@ th,td{color:#e1e8eb;border-color:#6d7a80;padding:10px 8px}th{color:#c2d0d6}.empt
 @media(max-width:600px){header{padding:16px}main{padding:0 16px 16px}.fields{gap:12px}.badge{max-width:100px}.section-head{flex-wrap:wrap}}
 .status-band{display:flex;padding:12px 0}
 .support,.support p,.hint,#interface-help{color:#c7d0d3}
+.config-panel {
+  --config-line: #687579;
+  --option-bg: #39464b;
+  --option-border: #748389;
+  --option-muted: #c7d0d3;
+}

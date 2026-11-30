@@ -20,7 +20,7 @@ function fixture({failRun=false,confirmed=true,inventory=interfaces,initialConfi
   }
   const form=element("config"),submit=element("submit");
   const fields=Object.entries(initialConfig).filter(([key])=>!["downstream","enabled"].includes(key)).map(([name,value])=>{
-    const input=element(name);input.name=name;input.type=["enabled","autostart","pool_confirmed","dns_confirmed"].includes(name)?"checkbox":"text";
+    const input=element(name);input.name=name;input.type=["enabled","autostart","recover_on_link","pool_confirmed","dns_confirmed"].includes(name)?"checkbox":"text";
     input.value=value;return input;
   });
   fields.namedItem=name=>element(name);
@@ -76,6 +76,12 @@ const auto=fixture();await settle();
 auto.element("autostart").checked=true;
 await auto.element("config").listeners.submit({preventDefault(){}});
 assert.equal(auto.saved().autostart,"1");
+const recovery=fixture();await settle();
+recovery.element("autostart").checked=true;
+recovery.element("recover_on_link").checked=true;
+await recovery.element("run-service").listeners.click();
+assert.equal(recovery.saved().autostart,"1");
+assert.equal(recovery.saved().recover_on_link,"1");
 assert.equal(auto.saved().enabled,"1");
 assert.deepEqual(auto.calls.map(call=>call.action),["read","save"]);
 

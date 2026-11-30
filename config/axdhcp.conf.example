@@ -11,5 +11,6 @@ dns=10.0.0.1
 lease_seconds=600
 test_seconds=300
 autostart=0
+recover_on_link=0
 pool_confirmed=0
 dns_confirmed=0

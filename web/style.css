@@ -7,3 +7,65 @@
 .support[open] summary{margin-bottom:14px}
 .support p,.hint,#interface-help{font-size:12px;line-height:1.6;color:#627078}
 .confirmations{margin-top:16px}
+
+.config-panel {
+  --config-line: #dce1e5;
+  --option-bg: #fff;
+  --option-border: #cbd3d9;
+  --option-muted: #52616c;
+}
+.config-group + .config-group {
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--config-line);
+}
+.config-group > h2, .config-group-heading { margin-bottom: 12px; }
+.config-group-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.config-group .fields, .operation-options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+#interface-help { margin: 6px 0 12px; }
+#downstream-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+}
+.downstream input:disabled + span { opacity: .78; }
+.config-group .confirmations {
+  flex-flow: row wrap;
+  gap: 6px 20px;
+  margin-top: 12px;
+}
+.config-group .confirmations input, .operation-option input { margin: 2px 0 0; }
+.operation-options { display: grid; }
+.operation-option {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--option-border);
+  border-radius: 5px;
+  background: var(--option-bg);
+  line-height: 1.4;
+  cursor: pointer;
+}
+.operation-option strong, .operation-option small { display: block; }
+.operation-option strong { font-size: 13px; font-weight: 600; }
+.operation-option small { margin-top: 3px; color: var(--option-muted); font-size: 12px; }
+.config-panel > .actions {
+  border-top: 1px solid var(--config-line);
+  padding-top: 14px;
+}
+
+@media (max-width: 520px) {
+  .config-group .fields, .operation-options { grid-template-columns: minmax(0, 1fr); }
+  #downstream-options { flex-direction: column; }
+}

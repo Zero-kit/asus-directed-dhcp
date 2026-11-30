@@ -85,7 +85,7 @@ class RouterInstallTests(unittest.TestCase):
             self.assertEqual((ks / "init.d/V99axdhcp.sh").stat().st_mode & 0o777, 0o755)
             self.assertFalse((ks / "init.d/S99axdhcp.sh").exists())
             conf = ks / "axdhcp/config/axdhcp.conf"
-            conf.write_text(conf.read_text().replace("lease_seconds=600", "lease_seconds=1200").replace("enabled=0", "enabled=1").replace("autostart=0", "autostart=1").replace("pool_confirmed=0", "pool_confirmed=1").replace("dns_confirmed=0", "dns_confirmed=1"))
+            conf.write_text(conf.read_text().replace("lease_seconds=600", "lease_seconds=1200").replace("enabled=0", "enabled=1").replace("autostart=0", "autostart=1").replace("recover_on_link=0", "recover_on_link=1").replace("pool_confirmed=0", "pool_confirmed=1").replace("dns_confirmed=0", "dns_confirmed=1"))
             (ks / "init.d/S99axdhcp.sh").write_text("legacy boot hook\n")
             # Old stop is intercepted, never operates on router networking.
             old = ks / "axdhcp/backend/axdhcp.sh"
@@ -96,6 +96,7 @@ class RouterInstallTests(unittest.TestCase):
             self.assertIn("lease_seconds=1200", conf.read_text())
             self.assertIn("enabled=0", conf.read_text())
             self.assertIn("autostart=0", conf.read_text())
+            self.assertIn("recover_on_link=0", conf.read_text())
             self.assertEqual(list(ks.glob(".axdhcp-install.*")),[])
             self.assertFalse((ks / "init.d/S99axdhcp.sh").exists())
             (ks / "init.d/V99axdhcp.sh").write_text("old boot hook\n")

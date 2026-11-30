@@ -36,6 +36,8 @@ function validate(c) {
   }
   if(!["0","1"].includes(c.autostart)) throw new Error("开机自动运行设置无效");
   if(c.autostart==="1" && (c.pool_confirmed!=="1" || c.dns_confirmed!=="1")) throw new Error("开机自动运行需确认地址池和 DNS");
+  if(!["0","1"].includes(c.recover_on_link)) throw new Error("断线恢复设置无效");
+  if(c.recover_on_link==="1" && (c.pool_confirmed!=="1" || c.dns_confirmed!=="1")) throw new Error("断线恢复需确认地址池和 DNS");
   const s=ipv4(c.pool_start), e=ipv4(c.pool_end), g=ipv4(c.gateway), mask=ipv4(c.netmask), block=4294967296-mask;
   if (mask<2147483648 || mask>4294967292 || !Number.isInteger(Math.log2(block))) throw new Error("请输入连续的子网掩码（/1 至 /30）");
   const net=Math.floor(s/block)*block, broadcast=net+block-1;
@@ -160,6 +162,7 @@ form.addEventListener("submit", async event => {
   try {
     validate(c);
     if(c.autostart==="1" && !window.confirm("保存后，每次重启路由器都会自动启动华硕发地址。目前客户端分配及上下游互不影响仍未验收。确认启用开机自动运行？")) return;
+    if(c.recover_on_link==="1" && !window.confirm("启用断线恢复后，服务会在原有网络恢复时自动重启 DHCP。确认启用？")) return;
     operationBusy=true;updateControls();
     if (window.axdhcpAPI) {
       const result=await callRouter("save",c); message.textContent=result.message;
@@ -186,7 +189,8 @@ for (const [id,action] of [["run-service","run"],["stop-service","stop"]]) {
         if(runConfig.pool_confirmed!=="1" || runConfig.dns_confirmed!=="1") throw new Error("请先核查地址池和 DNS，并勾选两项确认。");
       } catch(error) { message.textContent=window.axdhcpPresentation.errorMessage(error.message); return; }
       const bootText=runConfig.autostart==="1"?"已勾选开机自动运行，重启后也会自动启动。":"重启后需手动启动。";
-      if(!window.confirm(`将保存当前配置并启动华硕持续发地址，直到停止或发生故障。${bootText}客户端分配及上下游互不影响尚未验收，可能影响获取地址。确认启动？`)) return;
+      const recoveryText=runConfig.recover_on_link==="1"?"已勾选断线恢复，原有网络恢复后会自动重启 DHCP。":"";
+      if(!window.confirm(`将保存当前配置并启动华硕持续发地址，直到停止或发生故障。${bootText}${recoveryText}客户端分配及上下游互不影响尚未验收，可能影响获取地址。确认启动？`)) return;
     }
     operationBusy=true;updateControls();
     message.textContent=action==="run"?"正在保存并启动，请稍候…":"正在执行，请稍候…";

@@ -12,7 +12,7 @@ function ip(s, a,n,i,v) {
 function unicast(v) { return v>=16777216 && v<3758096384 && int(v/16777216)!=127 && int(v/65536)!=43518 }
 function iface(s) { return length(s)>0 && length(s)<=15 && s~/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ }
 BEGIN {
-    order="enabled bridge backhaul downstream pool_start pool_end netmask gateway dns lease_seconds test_seconds autostart pool_confirmed dns_confirmed"
+    order="enabled bridge backhaul downstream pool_start pool_end netmask gateway dns lease_seconds test_seconds autostart pool_confirmed dns_confirmed recover_on_link"
     nkeys=split(order,keys," "); for(i=1;i<=nkeys;i++) allowed[keys[i]]=1
 }
 /^[ \t]*#/ || /^[ \t]*$/ { next }
@@ -24,9 +24,12 @@ BEGIN {
     c[k]=v
 }
 END {
+    if(!("recover_on_link" in c)) c["recover_on_link"]="0"
     for(i=1;i<=nkeys;i++) if(!(keys[i] in c)) fail("missing " keys[i])
     for(k in c) if(k=="enabled" || k=="autostart" || k=="pool_confirmed" || k=="dns_confirmed") if(c[k]!~/^[01]$/) fail(k)
     if(c["autostart"]=="1" && (c["enabled"]!="1" || c["pool_confirmed"]!="1" || c["dns_confirmed"]!="1")) fail("autostart requires enabled and pool/DNS confirmations")
+    if(c["recover_on_link"]!~/^[01]$/) fail("recover_on_link")
+    if(c["recover_on_link"]=="1" && (c["enabled"]!="1" || c["pool_confirmed"]!="1" || c["dns_confirmed"]!="1")) fail("link recovery requires enabled and pool/DNS confirmations")
     if(!iface(c["bridge"]) || !iface(c["backhaul"]) || c["bridge"]==c["backhaul"]) fail("invalid bridge/backhaul interfaces")
     count=split(c["downstream"],members,",")
     if(count<1 || count>8) fail("select 1..8 downstream interfaces")

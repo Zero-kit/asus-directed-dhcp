@@ -6,7 +6,7 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/axdhcp-router-build.XXXXXX")
 cleanup() { rm -rf "$stage/axdhcp"; rmdir "$stage"; }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
-version=0.5.6-interfaces
+version=0.5.8-layout
 display_version=${version%%-*}
 mkdir -p "$stage/axdhcp/scripts" "$stage/axdhcp/webs" "$stage/axdhcp/res/axdhcp" "$BASE/dist"
 cp -R "$BASE/backend" "$BASE/config" "$stage/axdhcp/"

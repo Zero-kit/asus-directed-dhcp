@@ -19,7 +19,7 @@ sh "$SRC/backend/axdhcp.sh" validate "$SRC/config/axdhcp.conf.example" >/dev/nul
 # (this package's extraction directory). Only inspect legacy lifecycle markers.
 for runtime in /tmp/axdhcp /tmp/axdhcp-runtime; do
     active=0
-    for marker in generation rules.owned dns.identity dns.launching dnsmasq.pid boot.pending; do
+    for marker in generation rules.owned dns.identity dns.launching dnsmasq.pid boot.pending recovery.pending; do
         [ ! -e "$runtime/$marker" ] || active=1
     done
     if [ "$active" = 1 ]; then
@@ -76,7 +76,7 @@ cp "$SRC/version" "$DEST/VERSION"
 cp "$DEST/config/axdhcp.conf.example" "$DEST/config/axdhcp.conf"
 if [ -f "$backup/backend/config/axdhcp.conf" ]; then
     # Retain user settings, but an integration upgrade must never arm DHCP.
-    sed -e 's/^enabled=.*/enabled=0/' -e 's/^autostart=.*/autostart=0/' "$backup/backend/config/axdhcp.conf" > "$DEST/config/axdhcp.conf"
+    sed -e 's/^enabled=.*/enabled=0/' -e 's/^autostart=.*/autostart=0/' -e 's/^recover_on_link=.*/recover_on_link=0/' "$backup/backend/config/axdhcp.conf" > "$DEST/config/axdhcp.conf"
 fi
 sh "$DEST/backend/axdhcp.sh" validate "$DEST/config/axdhcp.conf" >/dev/null
 chmod 700 "$DEST/backend/axdhcp.sh"

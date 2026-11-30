@@ -50,23 +50,54 @@ class InterfaceTests(unittest.TestCase):
             for name in ["br-lan","br-guest","wifi0","wifi1","wifi1.2","eth2"]:
                 (net / name / "address").write_text("02:00:00:00:00:01\n")
                 (net / name / "carrier").write_text("1\n")
+                (net / name / "flags").write_text("0x1003\n")
                 (net / name / "operstate").write_text("up\n")
             library=(ROOT / "backend/axdhcp.sh").read_text().split('case ${1:-help} in',1)[0]
             prefix=library+'''
-ip() { printf 'UP\\n'; }
+ip() {
+    case "$*" in
+        'link show dev '*) printf '3: wifi1: <LOWER_UP> mtu 1500 state DOWN\\n';;
+        '-4 addr show dev br-lan')
+            printf '    inet %s/24 scope global br-lan\\n       valid_lft %ssec preferred_lft %ssec\\n' "$bridge_ip" "$lifetime" "$lifetime";;
+        '-4 route show default') printf 'default via 10.0.0.1 dev br-lan\\n';;
+    esac
+}
 wl() { printf '02:00:00:00:00:01\\n'; }
 cat() {
     case "$1" in /proc/sys/net/ipv4/ip_forward) printf '0\\n';; *) command cat "$@";; esac
 }
 BRIDGE=br-lan; BACKHAUL=wifi1; DOWN=wifi0,wifi1.2
+bridge_ip=10.0.0.7; lifetime=3600
 '''
             backend_env={**env,"AXDHCP_HOME":str(ROOT)}
             for suffix,expected in [("network_fingerprint",0),("DOWN=wifi1; network_fingerprint",1),("BRIDGE=br-guest; network_fingerprint",1),("DOWN=wifi0; BACKHAUL=wifi0; network_fingerprint",1)]:
                 checked=subprocess.run(["sh"],input=prefix+suffix,env=backend_env,capture_output=True,text=True,timeout=15)
                 self.assertEqual(checked.returncode,expected,checked.stderr)
+            address_snapshots = prefix + '''
+initial=$(network_fingerprint) || exit 1
+lifetime=3598
+live=$(network_fingerprint) || exit 2
+[ "$initial" = "$live" ] || exit 3
+bridge_ip=10.0.0.8
+live=$(network_fingerprint) || exit 4
+[ "$initial" != "$live" ]
+'''
+            checked=subprocess.run(["sh"],input=address_snapshots,env=backend_env,capture_output=True,text=True,timeout=15)
+            self.assertEqual(checked.returncode, 0, f"{checked.returncode}: {checked.stderr}")
+            flags = net / "wifi1/flags"
+            flags.write_text("0x10000\n")
+            checked=subprocess.run(["sh"],input=prefix+"network_fingerprint reason",env=backend_env,capture_output=True,text=True,timeout=15)
+            self.assertEqual(checked.returncode, 2, checked.stderr)
+            self.assertIn("interface wifi1 is down", checked.stdout)
+            flags.write_text("invalid\n")
+            checked=subprocess.run(["sh"],input=prefix+"network_fingerprint reason",env=backend_env,capture_output=True,text=True,timeout=15)
+            self.assertEqual(checked.returncode, 1, checked.stderr)
+            self.assertIn("interface wifi1 returned invalid flags", checked.stdout)
+            flags.write_text("0x1003\n")
             data["wl0_mode"]="sta";db.write_text(json.dumps(data))
             changed=subprocess.run(["sh"],input=prefix+"network_fingerprint",env=backend_env,capture_output=True,text=True,timeout=15)
             self.assertEqual(changed.returncode,1,changed.stderr)
+            self.assertIn("interface wifi0 is no longer a wireless AP", changed.stderr)
             data.update({"wl0_mode":"ap","wl1_mode":"ap","sw_mode":"3","wlc_mode":"1","wlc_band":"1"});db.write_text(json.dumps(data))
             repeater=subprocess.run(["sh",str(ROOT / "backend/discover.sh")],env=env,capture_output=True,text=True,timeout=15)
             repeater_items={item["name"]:item for item in json.loads(repeater.stdout)}

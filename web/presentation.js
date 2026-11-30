@@ -6,6 +6,7 @@ window.axdhcpPresentation = {
     }));
   },
   stateLabel(status) {
+    if(status.recovery_pending==="1") return "DHCP 已停 · 等待网络恢复";
     if(status.state==="fault" || status.rules==="fault") return "故障 · 需要恢复";
     if(status.service==="started") return "DHCP 运行中";
     if(status.boot_pending==="1") return "开机启动中 · 等待网络";
@@ -19,6 +20,7 @@ window.axdhcpPresentation = {
       ["Configuration is disabled", "已保存的配置尚未启用，请重新点击“启动”；若仍失败，请复制诊断报告。"],
       ["Confirm pool ownership and DNS service first", "请核查地址池无占用、DNS 可用，勾选两项确认并保存。"],
       ["autostart requires enabled", "开机自动运行需要同时启用服务，并确认地址池和 DNS。"],
+      ["link recovery requires enabled", "断线恢复需要同时启用服务，并确认地址池和 DNS。"],
       ["Interface identity or network environment rejected", "网络尚未就绪或接口与已适配环境不一致，请运行只读检查并复制诊断报告。"],
       ["Default route mismatch", "配置中的默认网关与路由器实际默认路由不一致，或存在多个默认路由。请核对下面的预期值与实际值。"],
       ["Cannot read default route", "无法读取路由器默认路由，请查看下方原始信息并复制诊断报告。"],

@@ -7,27 +7,60 @@
 <div class="notice"><strong>软件中心框架待确认</strong><p>此页面未连接路由器。保存仅保留在当前浏览器；网络操作待实际 API、鉴权与硬件路径确认后开放。</p></div>
 <section class="status-band" aria-label="运行状态"><strong id="service-state">未连接</strong></section>
 <form id="config">
-<section><div class="section-head"><h2>服务配置</h2></div>
-<div class="fields">
-<label>网络桥<select name="bridge" required><option value="">等待识别</option></select></label>
-<label>上游回程<select name="backhaul" required><option value="">先选择网络桥</option></select></label>
-<fieldset class="downstream"><legend>下游 Wi-Fi（可多选）</legend><div id="downstream-options">等待识别</div></fieldset>
-<label>开机自动运行<span class="checkbox-field"><input name="autostart" type="checkbox">重启后自动启动</span></label>
-<label>地址池起点<input name="pool_start" required maxlength="15" inputmode="decimal"></label>
-<label>地址池终点<input name="pool_end" required maxlength="15" inputmode="decimal"></label>
-<label>子网掩码<input name="netmask" required maxlength="15"></label>
-<label>默认网关<input name="gateway" required maxlength="15"></label>
-<label>DNS<input name="dns" required maxlength="47"></label>
-<label>租约时间（秒）<input name="lease_seconds" type="number" min="120" max="86400" required></label>
-</div>
-<p id="interface-help">选择连接上游的回程，以及给设备连接的下游 Wi-Fi。</p>
-<button type="button" id="discover-interfaces">重新识别接口</button>
-<input name="test_seconds" type="hidden" value="300">
-<div class="confirmations"><label><input name="pool_confirmed" type="checkbox">地址池无静态地址、保留地址或绑定占用</label><label><input name="dns_confirmed" type="checkbox">DNS 地址可用</label></div>
-<div class="actions"><button type="submit">保存配置</button><button type="button" id="run-service" disabled>启动</button><button type="button" id="stop-service" disabled>停止并恢复</button><output id="message" role="status"></output></div>
-<output id="last-error" role="status" hidden></output>
-<p class="hint">启动会保存当前配置；修改运行中的配置，请先停止。</p>
-</section>
+  <section class="config-panel" aria-label="服务配置">
+    <div class="config-group" role="group" aria-labelledby="network-heading">
+      <div class="config-group-heading">
+        <h2 id="network-heading">网络接口</h2>
+        <button type="button" id="discover-interfaces">重新识别接口</button>
+      </div>
+      <div class="fields">
+        <label>网络桥<select name="bridge" required><option value="">等待识别</option></select></label>
+        <label>上游回程<select name="backhaul" required><option value="">先选择网络桥</option></select></label>
+      </div>
+      <p id="interface-help">选择连接上游的回程，以及给设备连接的下游 Wi-Fi。</p>
+      <fieldset class="downstream">
+        <legend>下游 Wi-Fi（可多选）</legend>
+        <div id="downstream-options">等待识别</div>
+      </fieldset>
+    </div>
+    <div class="config-group" role="group" aria-labelledby="dhcp-heading">
+      <h2 id="dhcp-heading">DHCP 参数</h2>
+      <div class="fields">
+        <label>地址池起点<input name="pool_start" required maxlength="15" inputmode="decimal"></label>
+        <label>地址池终点<input name="pool_end" required maxlength="15" inputmode="decimal"></label>
+        <label>子网掩码<input name="netmask" required maxlength="15"></label>
+        <label>默认网关<input name="gateway" required maxlength="15"></label>
+        <label>DNS<input name="dns" required maxlength="47"></label>
+        <label>租约时间（秒）<input name="lease_seconds" type="number" min="120" max="86400" required></label>
+      </div>
+      <input name="test_seconds" type="hidden" value="300">
+      <div class="confirmations">
+        <label><input name="pool_confirmed" type="checkbox">地址池无静态地址、保留地址或绑定占用</label>
+        <label><input name="dns_confirmed" type="checkbox">DNS 地址可用</label>
+      </div>
+    </div>
+    <div class="config-group" role="group" aria-labelledby="options-heading">
+      <h2 id="options-heading">运行选项</h2>
+      <div class="operation-options">
+        <label class="operation-option">
+          <input name="autostart" type="checkbox" aria-describedby="autostart-help">
+          <span><strong>开机自动运行</strong><small id="autostart-help">路由器重启且网络就绪后启动 DHCP</small></span>
+        </label>
+        <label class="operation-option">
+          <input name="recover_on_link" type="checkbox" aria-describedby="recovery-help">
+          <span><strong>断线恢复</strong><small id="recovery-help">原有网络恢复并稳定后重启 DHCP</small></span>
+        </label>
+      </div>
+    </div>
+    <div class="actions">
+      <button type="submit">保存配置</button>
+      <button type="button" id="run-service" disabled>启动</button>
+      <button type="button" id="stop-service" disabled>停止并恢复</button>
+      <output id="message" role="status"></output>
+    </div>
+    <output id="last-error" role="status" hidden></output>
+    <p class="hint">启动会保存当前配置。修改运行中的配置，请先停止。</p>
+  </section>
 </form>
 <section><div class="section-head"><h2>运行记录</h2><button type="button" id="refresh">刷新</button></div>
 <div class="tabs" role="tablist"><button role="tab" aria-selected="true" aria-controls="leases" id="tab-leases">DHCP 租约</button><button role="tab" aria-selected="false" aria-controls="rules" id="tab-rules">规则计数</button><button role="tab" aria-selected="false" aria-controls="logs" id="tab-logs">日志</button></div>

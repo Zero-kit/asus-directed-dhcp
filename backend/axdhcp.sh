@@ -23,7 +23,19 @@ die() {
 get() { awk -F= -v k="$1" '$1==k {print substr($0,index($0,"=")+1)}' "$2"; }
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$RUN/control.log"; }
 state() { printf '%s\n' "$1" > "$RUN/state.new" && mv "$RUN/state.new" "$RUN/state"; }
-identity() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+process_stat() {
+    # The command name can contain spaces and parentheses. Fields after it
+    # begin with process state (field 3) and include start time (field 22).
+    awk 'sub(/^.*\) /, "") && $20 ~ /^[0-9]+$/ {print $20, $1}' "/proc/$1/stat" 2>/dev/null
+}
+identity() { identity_stat=$(process_stat "$1"); printf '%s\n' "${identity_stat%% *}"; }
+process_exited() {
+    if exit_stat=$(process_stat "$1") && [ -n "$exit_stat" ]; then
+        [ "${exit_stat%% *}" = "$2" ] || return 0
+        case ${exit_stat#* } in Z|X|x) return 0;; *) return 1;; esac
+    fi
+    [ ! -d "/proc/$1" ] && ! kill -0 "$1" 2>/dev/null
+}
 effective_uid() {
     if [ -r /proc/self/status ]; then
         awk '$1=="Uid:" { found=1; uid=$3 } END { if(!found) exit 1; print uid }' /proc/self/status
@@ -45,7 +57,7 @@ unlock() { if [ "$LOCKED" = 1 ]; then rm -f "$RUN/lock/owner"; rmdir "$RUN/lock"
 lock() {
     lock_attempt=0
     while ! mkdir "$RUN/lock" 2>/dev/null; do
-        lock_attempt=$((lock_attempt+1)); [ "$lock_attempt" -lt 5 ] || return 1; sleep 1
+        lock_attempt=$((lock_attempt+1)); [ "$lock_attempt" -lt "${1:-5}" ] || return 1; sleep 1
     done
     LOCKED=1
     printf '%s %s\n' "$$" "$(identity "$$")" > "$RUN/lock/owner"
@@ -64,7 +76,7 @@ same_generation() { [ "$(cat "$RUN/generation" 2>/dev/null)" = "$1" ]; }
 owned_process() {
     role=$1
     [ -r "$RUN/$role.identity" ] || return 1
-    read -r proc_pid proc_start proc_gen < "$RUN/$role.identity"
+    read -r proc_pid proc_start proc_gen < "$RUN/$role.identity" || return 1
     [ -z "${2:-}" ] || [ "$proc_gen" = "$2" ] || return 1
     case $proc_pid:$proc_start in *[!0-9:]*|:|*:) return 1;; esac
     [ "$(identity "$proc_pid")" = "$proc_start" ] || return 1
@@ -78,29 +90,38 @@ owned_process() {
     fi
     kill -0 "$proc_pid" 2>/dev/null
 }
-boot_wait_alive() {
-    [ -s "$RUN/boot.pending" ] || return 1
-    read -r waiting_pid waiting_start < "$RUN/boot.pending"
+recorded_owner_alive() {
+    [ -s "$1" ] || return 1
+    read -r waiting_pid waiting_start waiting_gen < "$1" || return 1
+    [ -z "${2:-}" ] || [ "$waiting_gen" = "$2" ] || return 1
     case $waiting_pid:$waiting_start in *[!0-9:]*|:|*:) return 1;; esac
     [ "$(identity "$waiting_pid")" = "$waiting_start" ] && kill -0 "$waiting_pid" 2>/dev/null
 }
 stop_dns() {
     stop_token=${1:-}
-    if [ ! -r "$RUN/dns.identity" ] && { [ -f "$RUN/dns.launching" ] || [ -f "$RUN/dnsmasq.pid" ]; }; then
+    if [ -e "$RUN/dns.identity" ]; then
+        read -r stop_pid stop_start stop_gen < "$RUN/dns.identity" || return 1
+        [ -z "$stop_token" ] || [ "$stop_gen" = "$stop_token" ] || return 0
+        case $stop_pid in ''|*[!0-9]*) return 1;; esac
+        case $stop_start in ''|*[!0-9]*) return 1;; esac
+        [ "$stop_pid" -gt 1 ] 2>/dev/null || return 1
+        if owned_process dns "$stop_gen" && [ "$proc_pid:$proc_start" = "$stop_pid:$stop_start" ] &&
+           kill -TERM "$stop_pid" 2>/dev/null; then
+            stop_attempt=0
+            while [ "$stop_attempt" -lt 5 ] && ! process_exited "$stop_pid" "$stop_start"; do
+                sleep 1
+                stop_attempt=$((stop_attempt+1))
+            done
+            if ! process_exited "$stop_pid" "$stop_start" &&
+               owned_process dns "$stop_gen" && [ "$proc_pid:$proc_start" = "$stop_pid:$stop_start" ]; then
+                kill -KILL "$stop_pid" 2>/dev/null && sleep 1
+            fi
+        fi
+        # Losing access to /proc/PID/cmdline after TERM does not prove exit.
+        process_exited "$stop_pid" "$stop_start" || return 1
+    elif [ -f "$RUN/dns.launching" ] || [ -f "$RUN/dnsmasq.pid" ]; then
         if [ -n "$stop_token" ] && [ -f "$RUN/dns.launching" ] && [ "$(cat "$RUN/dns.launching")" != "$stop_token" ]; then return 0; fi
         return 1
-    fi
-    if owned_process dns "$stop_token"; then
-        kill -TERM "$proc_pid" || return 1
-        n=0
-        while owned_process dns "$stop_token" && [ "$n" -lt 5 ]; do sleep 1; n=$((n+1)); done
-        if owned_process dns "$stop_token"; then kill -KILL "$proc_pid" || return 1; sleep 1; fi
-        owned_process dns "$stop_token" && return 1
-    elif [ -r "$RUN/dns.identity" ]; then
-        read -r old_pid old_start old_gen < "$RUN/dns.identity"
-        [ -z "$stop_token" ] || [ "$old_gen" = "$stop_token" ] || return 0
-        # A live reused PID is not our process and must never be killed.
-        if [ "$(identity "$old_pid")" = "$old_start" ]; then return 1; fi
     fi
     # Emergency supervisors stop only their generation; cleanup requires lock.
     if [ "$LOCKED" = 1 ]; then rm -f "$RUN/dns.identity" "$RUN/dnsmasq.pid" "$RUN/dns.launching"; fi
@@ -122,7 +143,6 @@ remove_rules() {
     [ -f "$RUN/rules.owned" ] || return 0
     BRIDGE=$(cat "$RUN/bridge.snapshot" 2>/dev/null || printf '%s' "${BRIDGE:-br0}")
     interface_name_valid "$BRIDGE" || return 1
-    cleanup_ok=1
     for hook in INPUT OUTPUT FORWARD; do
         grep -Fx "jump:$hook" "$RUN/rules.owned" >/dev/null || continue
         jump "$hook" -D >/dev/null 2>&1 || :
@@ -130,20 +150,40 @@ remove_rules() {
     for chain in AXDI AXDO AXDF; do
         grep -Fx "chain:$chain" "$RUN/rules.owned" >/dev/null || continue
         if chain_exists "$chain"; then
-            eb -F "$chain" && eb -X "$chain" || cleanup_ok=0
+            { eb -F "$chain" && eb -X "$chain"; } >/dev/null 2>&1 || :
         fi
     done
-    [ "$cleanup_ok" = 1 ] || return 1
+    # A failed per-chain lookup is ambiguous. A complete listing verifies
+    # absence even when the firmware already removed some of our rules.
+    cleanup_listing=$(eb -L 2>&1) || { log "Cannot verify rule cleanup: $cleanup_listing"; return 1; }
+    cleanup_detail=$(printf '%s\n' "$cleanup_listing" | awk '
+        FILENAME != "-" { if ($0 ~ /^chain:/) owned[substr($0, 7)] = 1; next }
+        $1 == "Bridge" && $2 == "chain:" {
+            sub(/,$/, "", $3)
+            seen[$3] = 1
+            if ($3 in owned) remaining = remaining " " $3
+        }
+        END {
+            if (!seen["INPUT"] || !seen["OUTPUT"] || !seen["FORWARD"]) {
+                print "filter table listing is incomplete"; exit 1
+            }
+            if (remaining != "") { print "remaining chains:" remaining; exit 1 }
+        }' "$RUN/rules.owned" -) || { log "Cannot verify rule cleanup: $cleanup_detail"; return 1; }
     rm -f "$RUN/rules.owned" "$RUN/rules.fingerprint"
 }
 rules_fingerprint() {
-    for chain in AXDI AXDO AXDF; do eb -L "$chain" --Lx || return 1; done
+    for chain in AXDI AXDO AXDF; do
+        eb -L "$chain" --Lx || { printf 'cannot list chain %s\n' "$chain" >&2; return 1; }
+    done
     for spec in INPUT:AXDI OUTPUT:AXDO FORWARD:AXDF; do
         hook=${spec%:*}; chain=${spec#*:}
-        listing=$(eb -L "$hook" --Lx) || return 1
+        listing=$(eb -L "$hook" --Lx) || { printf 'cannot list chain %s\n' "$hook" >&2; return 1; }
         printf '%s\n' "$listing" | awk -v h="$hook" -v c="$chain" '
             $0 ~ " -A " h " " { n++; if(n==1 && $NF==c && $(NF-1)=="-j") first=1; if($NF==c && $(NF-1)=="-j") own++ }
-            END { if(first!=1 || own!=1) exit 1 }' || return 1
+            END { if(first!=1 || own!=1) exit 1 }' || {
+                printf '%s must jump to %s exactly once and as its first rule\n' "$hook" "$chain" >&2
+                return 1
+            }
         printf '%s\n' "$listing" | awk -v c="$chain" '$NF==c && $(NF-1)=="-j"'
     done
 }
@@ -171,49 +211,85 @@ install_rules() {
     done
     rules_fingerprint > "$RUN/rules.fingerprint" || return 1
 }
+fingerprint_difference() {
+    printf '%s\n' "$2" | awk '
+        FILENAME != "-" { expected[FNR] = $0; count = FNR; next }
+        !changed && (!(FNR in expected) || expected[FNR] != $0) {
+            printf "line %d, expected [%s], observed [%s]", FNR, expected[FNR], $0
+            changed = 1
+        }
+        END {
+            if (!changed && FNR < count)
+                printf "line %d, expected [%s], observed [missing]", FNR + 1, expected[FNR + 1]
+        }' "$1" -
+}
 check_rules() {
     observed=$(rules_fingerprint) || return 1
-    [ "$observed" = "$(cat "$RUN/rules.fingerprint" 2>/dev/null)" ]
+    expected_rules=$(cat "$RUN/rules.fingerprint" 2>/dev/null) || {
+        printf 'saved rule snapshot is unavailable\n' >&2
+        return 1
+    }
+    [ "$observed" = "$expected_rules" ] && return 0
+    printf 'rule contents changed: %s\n' "$(fingerprint_difference "$RUN/rules.fingerprint" "$observed")" >&2
+    return 1
 }
-network_fingerprint() {
-    downstream_interfaces >/dev/null || return 1
-    [ -d "$NET_ROOT/$BRIDGE/bridge" ] || return 1
-    [ "$BRIDGE" != "$BACKHAUL" ] || return 1
-    if wireless_prefix "$BACKHAUL" >/dev/null; then [ "$(wireless_role "$BACKHAUL")" = uplink ] || return 1
-    else [ "$(cat "$NET_ROOT/$BACKHAUL/type")" = 1 ] || return 1; fi
-    for iface in $(downstream_interfaces); do
-        [ "$iface" != "$BACKHAUL" ] && [ "$iface" != "$BRIDGE" ] || return 1
-        [ "$(wireless_role "$iface")" = ap ] || return 1
+network_error() {
+    if [ "$network_report" = reason ]; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "$1" >&2
+    fi
+    exit "${2:-1}"
+}
+network_fingerprint() (
+    network_report=${1:-}
+    downstream=$(downstream_interfaces) || network_error 'invalid downstream interface list'
+    [ -d "$NET_ROOT/$BRIDGE/bridge" ] || network_error "bridge $BRIDGE is missing"
+    [ "$BRIDGE" != "$BACKHAUL" ] || network_error "backhaul $BACKHAUL is the bridge"
+    if wireless_prefix "$BACKHAUL" >/dev/null; then
+        [ "$(wireless_role "$BACKHAUL")" = uplink ] || network_error "interface $BACKHAUL is no longer a wireless uplink"
+    else
+        [ "$(cat "$NET_ROOT/$BACKHAUL/type")" = 1 ] || network_error "interface $BACKHAUL is not an Ethernet backhaul"
+    fi
+    for iface in $downstream; do
+        [ "$iface" != "$BACKHAUL" ] && [ "$iface" != "$BRIDGE" ] || network_error "downstream interface $iface overlaps the bridge or backhaul"
+        [ "$(wireless_role "$iface")" = ap ] || network_error "interface $iface is no longer a wireless AP"
     done
-    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || return 1
-    for iface in "$BACKHAUL" $(downstream_interfaces); do
-        interface_is_member "$BRIDGE" "$iface" || return 1
-        ip link show dev "$iface" | grep 'UP' >/dev/null || return 1
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] || network_error 'IPv4 forwarding is enabled or could not be read'
+    for iface in "$BACKHAUL" $downstream; do
+        interface_is_member "$BRIDGE" "$iface" || network_error "interface $iface is no longer a member of $BRIDGE"
+        iface_flags=$(cat "$NET_ROOT/$iface/flags") || network_error "cannot read interface $iface flags"
+        printf '%s\n' "$iface_flags" | grep -Eq '^0x[0-9A-Fa-f]{1,8}$' || network_error "interface $iface returned invalid flags"
+        # IFF_UP is bit zero. Carrier and operational state are separate.
+        [ "$((iface_flags & 1))" -eq 1 ] || network_error "interface $iface is down" 2
         printf '%s operstate=' "$iface"
-        cat "$NET_ROOT/$iface/operstate" || return 1
+        cat "$NET_ROOT/$iface/operstate" || network_error "cannot read interface $iface operational state"
         if [ -r "$NET_ROOT/$iface/carrier" ]; then
-            carrier=$(cat "$NET_ROOT/$iface/carrier") || return 1
-            [ "$carrier" = 1 ] || return 1
+            carrier=$(cat "$NET_ROOT/$iface/carrier") || network_error "cannot read interface $iface carrier"
+            [ "$carrier" != 0 ] || network_error "interface $iface lost carrier" 2
+            [ "$carrier" = 1 ] || network_error "interface $iface returned an invalid carrier state"
             printf '%s carrier=%s\n' "$iface" "$carrier"
         fi
     done
     for key in productid sw_mode re_mode wlc_mode wlc_band lan_ifname lan_ifnames wl0_ifname wl1_ifname wl1_vifs; do
         printf '%s=%s\n' "$key" "$(nvram get "$key")"
     done
-    ip -4 addr show dev "$BRIDGE" || return 1
-    ip -4 route show default || return 1
-    for iface in "$BRIDGE" "$BACKHAUL" $(downstream_interfaces); do
-        printf '%s=' "$iface"; cat "$NET_ROOT/$iface/address" || return 1
+    bridge_addresses=$(ip -4 addr show dev "$BRIDGE") || network_error "cannot read bridge $BRIDGE IPv4 address"
+    # The address stays the same while the kernel counts down its lifetime.
+    printf '%s\n' "$bridge_addresses" | awk '$1 != "valid_lft"' || network_error "cannot compare bridge $BRIDGE IPv4 address"
+    ip -4 route show default || network_error 'cannot read the IPv4 default route'
+    for iface in "$BRIDGE" "$BACKHAUL" $downstream; do
+        printf '%s=' "$iface"; cat "$NET_ROOT/$iface/address" || network_error "cannot read interface $iface MAC address"
     done
-    for iface in "$BACKHAUL" $(downstream_interfaces); do
+    for iface in "$BACKHAUL" $downstream; do
         wifi_prefix=$(wireless_prefix "$iface") || continue
         printf '%s role=%s prefix=%s\n' "$iface" "$(wireless_role "$iface" "$wifi_prefix")" "$wifi_prefix"
-        bssid=$(wl -i "$iface" bssid 2>/dev/null) || return 1
-        printf '%s\n' "$bssid" | grep -E '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' >/dev/null || return 1
-        [ "$bssid" != 00:00:00:00:00:00 ] || return 1
+        bssid=$(wl -i "$iface" bssid 2>/dev/null) || network_error "cannot read interface $iface BSSID"
+        printf '%s\n' "$bssid" | grep -E '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' >/dev/null || network_error "interface $iface returned an invalid BSSID"
+        [ "$bssid" != 00:00:00:00:00:00 ] || network_error "interface $iface has no associated BSSID" 2
         printf '%s %s\n' "$iface" "$bssid"
     done
-}
+)
 check_system_config() {
     [ -r /etc/dnsmasq.conf ] || die 'System dnsmasq configuration unavailable'
     awk -F= -v bridge="$BRIDGE" '$1 ~ /^[ \t]*no-dhcp-interface$/ {gsub(/[ \t]/,"",$2); if($2==bridge || $2=="*") found=1} END {exit !found}' /etc/dnsmasq.conf || die 'System DHCP exclusion unconfirmed for selected bridge'
@@ -244,6 +320,7 @@ preflight() {
     [ "$(effective_uid)" = 0 ] || die 'Network operations require root'
     for required in ip wl nvram ebtables dnsmasq readlink nohup; do which "$required" >/dev/null 2>&1 || die "Required network tool missing: $required"; done
     network_fingerprint > "$RUN/network.initial" || die "Interface identity or network environment rejected: bridge=$BRIDGE backhaul=$BACKHAUL downstream=$DOWN; check membership, wireless roles and link state"
+    [ -z "${recovery_network:-}" ] || [ "$(cat "$RUN/network.initial")" = "$recovery_network" ] || die 'Network topology changed before DHCP recovery'
     BRIDGE_CIDR=$(ip -4 addr show dev "$BRIDGE" | awk '$1=="inet" {print $2}')
     case $BRIDGE_CIDR in *" "*|*"
 "*|'') die 'Expected one IPv4 bridge address';; esac
@@ -293,7 +370,7 @@ make_dns_config() {
 abort_transaction() {
     stop_dns || { state fault; log 'DHCP identity/termination uncertain; filters retained'; return 1; }
     remove_rules || { state fault; log 'Rule cleanup incomplete'; return 1; }
-    rm -f "$RUN/generation" "$RUN/ready"
+    rm -f "$RUN/generation" "$RUN/ready" "$RUN/launch.identity"
     state "$1"
 }
 dns_startup_details() {
@@ -330,8 +407,11 @@ launch() {
     preflight
     [ ! -f "$RUN/dns.identity" ] && [ ! -f "$RUN/dns.launching" ] && [ ! -f "$RUN/dnsmasq.pid" ] && [ ! -f "$RUN/rules.owned" ] || die 'Residual transaction requires recovery'
     if [ "$mode" = dhcp ]; then make_dns_config || die 'Isolated dnsmasq configuration check failed'; fi
+    launch_start=$(identity "$$")
+    case $launch_start in ''|*[!0-9]*) die 'Cannot identify launch process';; esac
     token="$(date +%s)-$$"
-    printf '%s\n' "$token" > "$RUN/generation"
+    printf '%s\n' "$token" > "$RUN/generation" || die 'Cannot record transaction generation'
+    printf '%s %s %s\n' "$$" "$launch_start" "$token" > "$RUN/launch.identity" || { abort_transaction fault; die 'Cannot record launch process'; }
     printf '%s\n' "$mode" > "$RUN/mode"
     printf '%s\n' "$lifetime" > "$RUN/lifetime"
     printf '%s\n' "$DOWN" > "$RUN/downstream.snapshot" || { abort_transaction fault; die 'Cannot record selected interfaces'; }
@@ -371,24 +451,105 @@ exit_code=$startup_exit"
     watch_pid=$!; printf '%s %s\n' "$watch_pid" "$(identity "$watch_pid")" > "$RUN/watch.identity"
     sleep 1
     owned_process watch && owned_process timer && check_rules || { abort_transaction fault; die 'Supervision failed'; }
-    printf '%s\n' "$token" > "$RUN/ready"
-    rm -f "$RUN/last-error" "$RUN/boot.last-error"
+    printf '%s\n' "$token" > "$RUN/ready" || { abort_transaction fault; die 'Cannot record transaction readiness'; }
+    rm -f "$RUN/launch.identity" "$RUN/last-error" "$RUN/boot.last-error"
     log "Transaction started ($lifetime); hardware acceptance remains unverified"
     printf 'service=%s\ngeneration=%s\nlifetime=%s\n' "$mode" "$token" "$lifetime"
 }
 supervision_fault() {
     # Stop DHCP before waiting for a possibly stuck control lock.
     stop_dns "$token" || :
-    log "$1"
-    if lock; then same_generation "$token" && abort_transaction fault; unlock; else : > "$RUN/fault.$token"; fi
+    if lock; then
+        # A manual stop or expiry may have finished while we waited.
+        if same_generation "$token"; then
+            log "$1"
+            if abort_transaction fault && [ "${2:-}" = link ] &&
+               [ "$(cat "$RUN/lifetime")" = continuous ] && [ "$(cat "$RUN/mode")" = dhcp ] &&
+               [ "$(get recover_on_link "$CONF")" = 1 ]; then
+                recovery_network=$(cat "$RUN/network.initial") || recovery_network=
+                recovery_config=$(validate "$CONF" 2>/dev/null) || recovery_config=
+                recovery_start=$(identity "$$")
+                if [ -n "$recovery_network" ] && [ -n "$recovery_config" ] && [ -n "$recovery_start" ]; then
+                    recovery_owner="$$ $recovery_start $token"
+                    if printf '%s\n' "$recovery_owner" > "$RUN/recovery.pending"; then
+                        log 'DHCP recovery waiting for the previous network to stabilize'
+                        unlock
+                        recover_link
+                        return
+                    fi
+                fi
+            fi
+        fi
+        unlock
+    elif same_generation "$token"; then
+        log "$1"
+        : > "$RUN/fault.$token"
+    fi
+}
+recover_link() {
+    recovery_attempt=0
+    stable_checks=0
+    while [ "$recovery_attempt" -lt 90 ]; do
+        sleep 2
+        recovery_attempt=$((recovery_attempt + 1))
+        lock 1 || { stable_checks=0; continue; }
+        if [ "$(cat "$RUN/recovery.pending" 2>/dev/null)" != "$recovery_owner" ] ||
+           [ -s "$RUN/generation" ]; then
+            unlock
+            return
+        fi
+        if recovered_network=$(network_fingerprint 2>/dev/null) && [ "$recovered_network" = "$recovery_network" ]; then
+            stable_checks=$((stable_checks + 1))
+            if [ "$stable_checks" -ge 3 ]; then
+                rm -f "$RUN/recovery.pending" || { unlock; return 1; }
+                if ! current_config=$(validate "$CONF" 2>/dev/null) || [ "$current_config" != "$recovery_config" ]; then
+                    log 'DHCP recovery canceled because saved configuration changed'
+                    unlock
+                    return
+                fi
+                REPORT_ERRORS=1
+                LIFETIME=continuous
+                log 'Previous network is stable; restarting DHCP'
+                launch dhcp --network-change-confirmed --unverified-paths-acknowledged
+                unlock
+                return
+            fi
+        else
+            stable_checks=0
+        fi
+        unlock
+    done
+    if lock; then
+        if [ "$(cat "$RUN/recovery.pending" 2>/dev/null)" = "$recovery_owner" ]; then
+            rm -f "$RUN/recovery.pending"
+            log 'DHCP recovery timed out waiting for the previous network'
+        fi
+        unlock
+    fi
 }
 watch() {
     token=$1
     while same_generation "$token"; do
         if [ -f "$RUN/ready" ]; then
-            live=$(network_fingerprint) || live=invalid
-            if ! check_rules || [ "$live" != "$(cat "$RUN/network.initial")" ] || ! owned_process timer || { [ "$(cat "$RUN/mode")" = dhcp ] && ! owned_process dns; }; then
-                supervision_fault 'Watchdog detected rule, process or interface fault'
+            watch_reason=
+            watch_recovery=
+            if ! rule_detail=$(check_rules 2>&1); then
+                watch_reason="filter rules: $(printf '%s\n' "$rule_detail" | tail -n 1)"
+            elif live=$(network_fingerprint reason); probe_status=$?; [ "$probe_status" -ne 0 ]; then
+                watch_reason="network check: $(printf '%s\n' "$live" | tail -n 1)"
+                [ "$probe_status" != 2 ] || watch_recovery=link
+            elif ! expected_network=$(cat "$RUN/network.initial" 2>/dev/null); then
+                watch_reason='saved network snapshot is unavailable'
+            elif [ "$live" != "$expected_network" ]; then
+                watch_reason="network state changed: $(fingerprint_difference "$RUN/network.initial" "$live")"
+            elif ! owned_process timer; then
+                watch_reason='rollback supervisor process is missing or its identity changed'
+            elif [ "$(cat "$RUN/mode")" = dhcp ] && ! owned_process dns "$token"; then
+                watch_reason='dnsmasq process is missing or its identity changed'
+            fi
+            if [ -n "$watch_reason" ]; then
+                same_generation "$token" && [ -f "$RUN/ready" ] || break
+                supervision_fault "Watchdog detected fault: $watch_reason" "$watch_recovery"
                 exit 1
             fi
         fi
@@ -396,14 +557,51 @@ watch() {
     done
     stop_dns "$token" || :
 }
+dhcp_log_needs_rotation() {
+    if [ ! -f "$RUN/dhcp.log" ]; then
+        [ -f "$RUN/dhcp.log.1" ]
+        return
+    fi
+    dhcp_log_size=$(ls -ldn "$RUN/dhcp.log" 2>/dev/null | awk '{print $5}')
+    case $dhcp_log_size in ''|*[!0-9]*) return 1;; esac
+    [ "$dhcp_log_size" -ge 262144 ]
+}
+rotate_dhcp_log() {
+    dhcp_log_needs_rotation && lock 1 || return 0
+    if same_generation "$1" && [ -f "$RUN/ready" ] &&
+       owned_process dns "$1" && dhcp_log_needs_rotation; then
+        if [ -f "$RUN/dhcp.log" ]; then
+            mv -f "$RUN/dhcp.log" "$RUN/dhcp.log.1" || {
+                log 'Could not rotate DHCP log'
+                unlock
+                return
+            }
+        fi
+        if owned_process dns "$1"; then
+            kill -USR2 "$proc_pid" 2>/dev/null || log 'Could not reopen DHCP log; will retry'
+        fi
+    fi
+    unlock
+}
 timer() {
     token=$1
+    next_log_check=0
     while same_generation "$token"; do
-        if [ -f "$RUN/ready" ] && ! owned_process watch; then
-            supervision_fault 'Rollback supervisor detected watchdog exit'
+        if [ -f "$RUN/ready" ]; then
+            if ! owned_process watch; then
+                supervision_fault 'Rollback supervisor detected watchdog exit'
+                exit 1
+            fi
+        elif [ -f "$RUN/launch.identity" ] && ! recorded_owner_alive "$RUN/launch.identity" "$token" &&
+             [ ! -f "$RUN/ready" ] && same_generation "$token"; then
+            supervision_fault 'Rollback supervisor detected launch process exit before readiness'
             exit 1
         fi
         now=$(awk '{print int($1)}' /proc/uptime)
+        if [ "${now:-0}" -ge "$next_log_check" ] && [ -f "$RUN/ready" ]; then
+            next_log_check=$((now + 30))
+            [ "$(cat "$RUN/mode" 2>/dev/null)" != dhcp ] || rotate_dhcp_log "$token"
+        fi
         deadline=$(cat "$RUN/deadline" 2>/dev/null)
         if [ "$deadline" = continuous ]; then
             [ "$(cat "$RUN/lifetime" 2>/dev/null)" = continuous ] || { stop_dns "$token"; : > "$RUN/fault.$token"; exit 1; }
@@ -413,7 +611,7 @@ timer() {
         case $deadline in ''|*[!0-9]*) stop_dns "$token"; : > "$RUN/fault.$token"; exit 1;; esac
         if [ "$now" -ge "$deadline" ]; then
             if lock; then
-                if same_generation "$token"; then abort_transaction unverified; log 'Deadline reached; rolled back'; fi
+                if same_generation "$token" && abort_transaction unverified; then log 'Deadline reached; rolled back'; fi
                 unlock
             else
                 stop_dns "$token" || :
@@ -432,6 +630,7 @@ boot() {
     load
     [ "$(get autostart "$RUN/config.valid")" = 1 ] && [ "$(get enabled "$RUN/config.valid")" = 1 ] || { log 'Boot startup skipped: saved autostart or enabled is off'; unlock; return 0; }
     [ ! -s "$RUN/generation" ] || { log 'Boot startup skipped: transaction already exists'; unlock; return 0; }
+    if recorded_owner_alive "$RUN/recovery.pending"; then log 'Boot startup skipped: link recovery is pending'; unlock; return 0; fi
     if [ -s "$RUN/boot.pending" ]; then
         read -r boot_pid boot_start < "$RUN/boot.pending"
         case $boot_pid:$boot_start in *[!0-9:]*|:|*:) :;;
@@ -447,9 +646,9 @@ boot() {
         # Readiness probing is read-only and holds the same lock as manual
         # start/stop/save. The subprocess contains preflight's exit-on-error.
         if ( REPORT_ERRORS=0; preflight ) > "$RUN/boot.last-error" 2>&1; then
-            rm -f "$RUN/boot.pending"
             LIFETIME=continuous
             launch dhcp --network-change-confirmed --unverified-paths-acknowledged
+            rm -f "$RUN/boot.pending"
             unlock; return 0
         fi
         unlock
@@ -468,17 +667,18 @@ status() {
     status_token=$(cat "$RUN/generation" 2>/dev/null)
     [ ! -f "$RUN/fault.$status_token" ] || s=fault
     boot_dead=0
-    if [ -s "$RUN/boot.pending" ] && ! boot_wait_alive; then s=fault; boot_dead=1; fi
+    if [ -s "$RUN/boot.pending" ] && ! recorded_owner_alive "$RUN/boot.pending"; then s=fault; boot_dead=1; fi
     printf 'state=%s\nhardware_verified=0\n' "$s"
     if [ -r "$BASE/VERSION" ]; then printf 'backend_version='; cat "$BASE/VERSION"; fi
     if [ -s "$RUN/last-error" ]; then printf 'last_error='; tr '\n' ' ' < "$RUN/last-error"; printf '\n'; fi
     if [ "$boot_dead" = 1 ]; then printf 'last_error=Boot startup worker exited; stop and retry\n'
     elif [ -s "$RUN/boot.pending" ]; then printf 'boot_pending=1\n'; fi
+    if recorded_owner_alive "$RUN/recovery.pending"; then printf 'recovery_pending=1\n'; fi
     if owned_process dns; then printf 'service=started\n'; else printf 'service=stopped\n'; fi
     if [ -s "$RUN/generation" ]; then
         printf 'lifetime=%s\n' "$(cat "$RUN/lifetime" 2>/dev/null || printf temporary)"
         printf 'generation=%s\nmode=%s\n' "$(cat "$RUN/generation")" "$(cat "$RUN/mode")"
-        if check_rules; then printf 'rules=intact\n'; else printf 'rules=fault\n'; fi
+        if check_rules 2>/dev/null; then printf 'rules=intact\n'; else printf 'rules=fault\n'; fi
         now=$(awk '{print int($1)}' /proc/uptime); deadline=$(cat "$RUN/deadline")
         if [ "$deadline" != continuous ]; then printf 'remaining_seconds=%s\n' "$((deadline-now))"; fi
     fi
@@ -492,19 +692,22 @@ case ${1:-help} in
         mkdir -p "$BASE/config" || die 'Cannot create config directory'
         validate "$2" > "$BASE/config/axdhcp.conf.new" || { rm -f "$BASE/config/axdhcp.conf.new"; die 'Configuration rejected'; }
         mv "$BASE/config/axdhcp.conf.new" "$CONF" || die 'Cannot save configuration'
-        if [ -f "$RUN/boot.pending" ]; then rm -f "$RUN/boot.pending"; state unverified; fi
+        if [ -f "$RUN/boot.pending" ] || [ -f "$RUN/recovery.pending" ]; then
+            rm -f "$RUN/boot.pending" "$RUN/recovery.pending" || die 'Cannot cancel pending startup'
+            state unverified
+        fi
         rm -f "$RUN/last-error"
         printf 'Saved; no network changes\n';;
     boot) [ "$#" = 1 ] || die 'boot takes no arguments'; boot;;
     run|start|test|filters-test)
         action=$1; shift; ensure_run; REPORT_ERRORS=1; lock || die 'Busy/stale lock; consult recovery manual'
-        rm -f "$RUN/boot.pending"
+        rm -f "$RUN/boot.pending" "$RUN/recovery.pending" || die 'Cannot cancel pending startup'
         LIFETIME=temporary
         if [ "$action" = run ]; then LIFETIME=continuous; fi
         if [ "$action" = filters-test ]; then launch filters "$@"; else launch dhcp "$@"; fi;;
     stop)
         ensure_run; REPORT_ERRORS=1; lock || die 'Busy/stale lock; consult recovery manual'
-        rm -f "$RUN/boot.pending"
+        rm -f "$RUN/boot.pending" "$RUN/recovery.pending" || die 'Cannot cancel pending startup'
         abort_transaction unverified || die 'Recovery required; see retained filters'
         log 'Stopped and restored plugin-owned rules';;
     rollback)
@@ -513,7 +716,10 @@ case ${1:-help} in
     status) if [ -d "$RUN" ]; then status; else printf 'state=unverified\nservice=stopped\nhardware_verified=0\n'; fi;;
     counters) for chain in AXDI AXDO AXDF; do eb -L "$chain" --Lc || exit 1; done;;
     leases) [ ! -f "$RUN/leases" ] || cat "$RUN/leases";;
-    logs) for path in "$RUN/control.log" "$RUN/dhcp.log" "$RUN/dnsmasq-check.log" "$RUN/dnsmasq-startup.log"; do [ ! -f "$path" ] || tail -n 100 "$path"; done;;
+    logs)
+        [ ! -f "$RUN/control.log" ] || tail -n 100 "$RUN/control.log"
+        { for path in "$RUN/dhcp.log.1" "$RUN/dhcp.log"; do [ ! -f "$path" ] || tail -n 100 "$path"; done; } | tail -n 100
+        for path in "$RUN/dnsmasq-check.log" "$RUN/dnsmasq-startup.log"; do [ ! -f "$path" ] || tail -n 100 "$path"; done;;
     __timer|__watch)
         internal=$1; [ "$#" = 2 ] || exit 1; [ -d "$RUN" ] || exit 1
         # Recovery must not depend on mutable user configuration or its parser.
