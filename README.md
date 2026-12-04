@@ -2,7 +2,7 @@
 
 在同网段的 AP / 无线中继环境中，为选中的下游 Wi-Fi 提供独立 DHCP 地址池，客户端仍使用上游路由器作为网关。
 
-适用于带 KoolShare / KoolCenter 软件中心的 hnd Asuswrt-Merlin 固件。当前离线安装包版本为 **0.5.8**，插件名称为 `axdhcp`。建议 GitHub 仓库名：`asus-directed-dhcp`。
+适用于带 KoolShare / KoolCenter 软件中心的 hnd Asuswrt-Merlin 固件。当前离线安装包版本为 **0.5.10**，插件名称为 `axdhcp`。建议 GitHub 仓库名：`asus-directed-dhcp`。
 
 ## 功能
 
@@ -27,7 +27,7 @@
 
 ## 安装与配置
 
-1. 获取 `axdhcp-0.5.8-layout.tar.gz`，在软件中心选择离线安装。
+1. 获取 `axdhcp-0.5.10.tar.gz`，在软件中心选择离线安装。
 2. 打开“华硕定向 DHCP”，核对网络桥、上游回程和下游 Wi-Fi。
 3. 设置地址池、网关、DNS 和租约时长，确认地址池无占用且 DNS 可用。
 4. 点击“启动”，页面会先保存当前配置，再启动服务。

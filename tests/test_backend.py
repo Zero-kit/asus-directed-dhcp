@@ -53,6 +53,25 @@ class BackendTests(unittest.TestCase):
     def db_read(self):
         return json.loads(self.db.read_text())
 
+    def test_private_dns_binary_is_a_real_copy_even_without_command_builtin(self):
+        firmware = self.root / "firmware-dnsmasq"
+        firmware.write_text("#!/bin/sh\nprintf 'firmware dnsmasq DHCP\\n'\n")
+        firmware.chmod(0o755)
+        (self.root / "dnsmasq").symlink_to(firmware)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
+        result = self.shell('''
+command() { printf 'command: not found\\n' >&2; return 127; }
+prepare_dns_binary
+"$RUN/axdhcp-dnsmasq" --version
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "firmware dnsmasq DHCP\n")
+        private = self.run / "axdhcp-dnsmasq"
+        self.assertFalse(private.is_symlink())
+        self.assertNotEqual(private.stat().st_ino, firmware.stat().st_ino)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((self.run / "axdhcp-dnsmasq.new").exists())
+
     def test_defaults_are_disabled_valid_data(self):
         result = self.call("validate", self.config)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -95,7 +114,7 @@ dnsmasq() {
     grep -q '^dhcp-host=02:00:00:00:00:01,ignore$' "$RUN/dnsmasq.conf" || return 9
     ! grep -q 'server-identifier' "$RUN/dnsmasq.conf"
 }
-make_dns_config
+make_dns_config dnsmasq
 ''')
         self.assertEqual(r.returncode,0,r.stderr)
         generated=(self.run / "dnsmasq.conf").read_text()
@@ -110,7 +129,7 @@ cp "$CONF" "$RUN/config.valid"
 BRIDGE=br0; REPORT_ERRORS=1
 ls() { return 0; }
 dnsmasq() { printf 'dnsmasq: bad dhcp-option at line 15\\n' >&2; return 1; }
-make_dns_config
+make_dns_config dnsmasq
 ''')
         self.assertEqual(r.returncode,1,r.stderr)
         self.assertIn("bad dhcp-option at line 15",r.stderr)
@@ -149,7 +168,7 @@ cat() {
     esac
 }
 dnsmasq() { return 0; }
-make_dns_config
+make_dns_config dnsmasq
 ''')
         self.assertEqual(r.returncode,0,r.stderr)
         generated=(self.run / "dnsmasq.conf").read_text()
@@ -172,7 +191,7 @@ cat() {
     esac
 }
 dnsmasq() { exit 9; }
-make_dns_config
+make_dns_config dnsmasq
 ''')
                 self.assertEqual(r.returncode,1,r.stderr)
                 self.assertIn("DHCP configuration generation failed",r.stderr)
@@ -181,7 +200,9 @@ make_dns_config
 
     @unittest.skipUnless(os.environ.get("AXDHCP_TEST_DNSMASQ"), "dnsmasq parser binary not configured")
     def test_generated_config_passes_real_dnsmasq_parser(self):
-        parser=shlex.quote(os.environ["AXDHCP_TEST_DNSMASQ"])
+        parser = Path(os.environ["AXDHCP_TEST_DNSMASQ"]).resolve()
+        (self.root / "dnsmasq").symlink_to(parser)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
         r=self.shell('''
 cp "$CONF" "$RUN/config.valid"
 BRIDGE=br0; BRIDGE_IP=10.0.0.7
@@ -189,11 +210,11 @@ ls() { printf 'eth6\\n'; }
 cat() {
     case "$1" in /sys/class/net/eth6/type) printf '1\\n';; /sys/class/net/eth6/address) printf '02:00:00:00:00:01\\n';; *) command cat "$@";; esac
 }
-dnsmasq() { '''+parser+''' "$@"; }
-make_dns_config
+prepare_dns_binary
+make_dns_config "$RUN/axdhcp-dnsmasq"
 ''')
         self.assertEqual(r.returncode,0,r.stderr)
-        old=subprocess.run([os.environ["AXDHCP_TEST_DNSMASQ"],"--test",f"--conf-file={self.run / 'dnsmasq.conf'}","--dhcp-option=option:server-identifier,10.0.0.7"],capture_output=True,text=True,timeout=10)
+        old=subprocess.run([parser,"--test",f"--conf-file={self.run / 'dnsmasq.conf'}","--dhcp-option=option:server-identifier,10.0.0.7"],capture_output=True,text=True,timeout=10)
         self.assertNotEqual(old.returncode,0)
         self.assertIn("bad dhcp-option",old.stderr)
 

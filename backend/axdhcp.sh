@@ -82,7 +82,13 @@ owned_process() {
     [ "$(identity "$proc_pid")" = "$proc_start" ] || return 1
     [ -r "/proc/$proc_pid/cmdline" ] || return 1
     if [ "$role" = dns ]; then
-        [ "$(basename "$(readlink "/proc/$proc_pid/exe" 2>/dev/null)")" = dnsmasq ] || return 1
+        proc_exe=$(readlink "/proc/$proc_pid/exe" 2>/dev/null) || return 1
+        case $proc_exe in
+            */dnsmasq) ;; # Allow shutdown of an instance started before upgrading.
+            */axdhcp-dnsmasq)
+                [ "$proc_exe" = "$(cd "$RUN" && pwd -P)/axdhcp-dnsmasq" ] || return 1;;
+            *) return 1;;
+        esac
         tr '\000' '\n' < "/proc/$proc_pid/cmdline" | grep -Fx -- "--conf-file=$RUN/dnsmasq.conf" >/dev/null || return 1
     else
         tr '\000' '\n' < "/proc/$proc_pid/cmdline" | grep -Fx -- "$SELF" >/dev/null || return 1
@@ -345,6 +351,18 @@ local_mac_exclusions() {
         printf 'dhcp-host=%s,ignore\n' "$mac" || die 'DHCP configuration generation failed: cannot write local MAC exclusions'
     done
 }
+prepare_dns_binary() {
+    dns_source=$(which dnsmasq 2>/dev/null) || die 'System dnsmasq executable not found'
+    [ -f "$dns_source" ] && [ -x "$dns_source" ] || die 'System dnsmasq is not an executable file'
+    dns_stage="$RUN/axdhcp-dnsmasq.new"
+    # Firmware matches the Linux process name. Execute a real copy with a
+    # different basename so restarting its dnsmasq leaves this instance alive.
+    if ! { rm -f "$dns_stage" && cp "$dns_source" "$dns_stage" &&
+           chmod 700 "$dns_stage" && mv -f "$dns_stage" "$RUN/axdhcp-dnsmasq"; }; then
+        rm -f "$dns_stage"
+        die 'Cannot prepare the private DHCP executable'
+    fi
+}
 make_dns_config() {
     # Prepare exclusions separately so every failure has an exact diagnostic,
     # and a failed enumeration cannot silently leave an incomplete config.
@@ -360,7 +378,7 @@ make_dns_config() {
         # interface. It must not be supplied as a configurable dhcp-option.
         cat "$RUN/mac-exclusions"
     } > "$RUN/dnsmasq.conf" || die 'DHCP configuration generation failed: cannot write dnsmasq configuration'
-    dns_check=$(dnsmasq --test "--conf-file=$RUN/dnsmasq.conf" 2>&1) || {
+    dns_check=$("$1" --test "--conf-file=$RUN/dnsmasq.conf" 2>&1) || {
         printf '%s\n' "$dns_check" > "$RUN/dnsmasq-check.log"
         [ -n "$dns_check" ] || dns_check='dnsmasq --test exited with failure but no diagnostic output'
         die "Isolated dnsmasq configuration check failed: $dns_check"
@@ -406,7 +424,10 @@ launch() {
     fi
     preflight
     [ ! -f "$RUN/dns.identity" ] && [ ! -f "$RUN/dns.launching" ] && [ ! -f "$RUN/dnsmasq.pid" ] && [ ! -f "$RUN/rules.owned" ] || die 'Residual transaction requires recovery'
-    if [ "$mode" = dhcp ]; then make_dns_config || die 'Isolated dnsmasq configuration check failed'; fi
+    if [ "$mode" = dhcp ]; then
+        prepare_dns_binary
+        make_dns_config "$RUN/axdhcp-dnsmasq" || die 'Isolated dnsmasq configuration check failed'
+    fi
     launch_start=$(identity "$$")
     case $launch_start in ''|*[!0-9]*) die 'Cannot identify launch process';; esac
     token="$(date +%s)-$$"
@@ -432,7 +453,7 @@ launch() {
     if [ "$mode" = dhcp ]; then
         printf '%s\n' "$token" > "$RUN/dns.launching" || { abort_transaction fault; die 'Cannot record DHCP launch intent'; }
         : > "$RUN/dnsmasq-startup.log" || { abort_transaction fault; die 'Cannot create DHCP startup diagnostic log'; }
-        dnsmasq --keep-in-foreground "--conf-file=$RUN/dnsmasq.conf" </dev/null >> "$RUN/dnsmasq-startup.log" 2>&1 &
+        "$RUN/axdhcp-dnsmasq" --keep-in-foreground "--conf-file=$RUN/dnsmasq.conf" </dev/null >> "$RUN/dnsmasq-startup.log" 2>&1 &
         dns_pid=$!; dns_start=$(identity "$dns_pid")
         printf '%s %s %s\n' "$dns_pid" "$dns_start" "$token" > "$RUN/dns.identity"
         sleep 1
@@ -445,6 +466,11 @@ exit_code=$startup_exit"
             fi
             abort_transaction fault || :
             die "DHCP startup failed: $startup_reason"
+        fi
+        dns_comm=$(cat "/proc/$dns_pid/comm" 2>/dev/null)
+        if [ "$dns_comm" != axdhcp-dnsmasq ]; then
+            abort_transaction fault || :
+            die "DHCP startup failed: unexpected process name: ${dns_comm:-unavailable}"
         fi
     fi
     nohup "$SELF" __watch "$token" </dev/null >> "$RUN/control.log" 2>&1 &

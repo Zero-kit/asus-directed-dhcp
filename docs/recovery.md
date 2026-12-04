@@ -15,7 +15,7 @@ sh /koolshare/axdhcp/backend/axdhcp.sh status
 
 ## fault 或停止失败
 
-先查看 `/tmp/axdhcp-runtime/control.log` 中的 watchdog 故障原因，以及同目录的 state、generation、dns.identity、lock/owner。用 `ebtables -t filter -L` 查看专属链与父链。`dns.identity` 记录 PID、/proc starttime 和 generation。后端只有在可执行文件名为 dnsmasq、启动时间与精确的 `--conf-file=/tmp/axdhcp-runtime/dnsmasq.conf` 参数匹配时才发信号。
+先查看 `/tmp/axdhcp-runtime/control.log` 中的 watchdog 故障原因，以及同目录的 state、generation、dns.identity、lock/owner。用 `ebtables -t filter -L` 查看专属链与父链。`dns.identity` 记录 PID、/proc starttime 和 generation。后端核对插件运行目录中的 axdhcp-dnsmasq 可执行文件（升级时也识别旧版 dnsmasq）、启动时间与精确的 `--conf-file=/tmp/axdhcp-runtime/dnsmasq.conf` 参数，匹配后才发信号。
 
 如果身份确认失败并且原 starttime 的进程仍存在，后端拒绝撤销过滤。由现场人员查看 `/proc/<PID>/exe`、`/proc/<PID>/stat`、cmdline 中的确切配置文件并确认是插件实例，再仅终止该 PID。不要终止相同 PID 下后来重用的系统进程。确认插件实例已经死亡后，再运行 stop；若身份异常需用户审查后修复专属 runtime 元数据。
 
